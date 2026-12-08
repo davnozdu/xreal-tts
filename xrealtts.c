@@ -1,0 +1,268 @@
+/*
+ * xrealtts - Offline Russian neural TTS combine for XREAL One Pro
+ * Silero v5.6 RU (weight-only INT8, ~21.7 MiB) + mmap stress/yo dictionary (stress.bin)
+ * Zero external ML runtimes; pure C99 + ARM64 NEON + pthreads.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "silero.h"
+#include "stress.h"
+
+/* ---- CPU frequency boost on XREAL One Pro (restored on exit) ---- */
+static char g_old_max[32] = "";
+static char g_old_min[32] = "";
+static int g_freq_changed = 0;
+
+static void write_sysfs(const char *path, const char *val) {
+    FILE *f = fopen(path, "w");
+    if (f) { fputs(val, f); fclose(f); }
+}
+
+static void restore_freq(void) {
+    if (!g_freq_changed) return;
+    if (g_old_min[0]) write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", g_old_min);
+    if (g_old_max[0]) write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", g_old_max);
+    g_freq_changed = 0;
+}
+
+static void boost_freq(int mhz) {
+    if (mhz <= 0) return;
+    FILE *fmax = fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "r");
+    if (!fmax) return;
+    if (!fgets(g_old_max, sizeof(g_old_max), fmax)) g_old_max[0] = 0;
+    fclose(fmax);
+    FILE *fmin = fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", "r");
+    if (fmin) {
+        if (!fgets(g_old_min, sizeof(g_old_min), fmin)) g_old_min[0] = 0;
+        fclose(fmin);
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d000\n", mhz);
+    write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", buf);
+    write_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", buf);
+    g_freq_changed = 1;
+    atexit(restore_freq);
+}
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static double read_proc_mb(const char *key) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0.0;
+    char line[256];
+    size_t klen = strlen(key);
+    double mb = 0.0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, klen) == 0) {
+            unsigned long kb = 0;
+            if (sscanf(line + klen, "%lu", &kb) == 1) mb = (double)kb / 1024.0;
+            break;
+        }
+    }
+    fclose(f);
+    return mb;
+}
+
+/* Write 48 kHz WAV (mono s16le for --out, or stereo s32le for XREAL libaudio) */
+static int write_wav_s16_mono(const char *path, const float *pcm, int nsamples) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    uint32_t data_bytes = (uint32_t)nsamples * 2u;
+    uint32_t riff_size = 36u + data_bytes;
+    uint16_t fmt = 1, ch = 1, bits = 16, align = 2;
+    uint32_t sr = 48000, br = sr * align, fmt_sz = 16;
+    fwrite("RIFF", 1, 4, f); fwrite(&riff_size, 4, 1, f);
+    fwrite("WAVEfmt ", 1, 8, f); fwrite(&fmt_sz, 4, 1, f);
+    fwrite(&fmt, 2, 1, f); fwrite(&ch, 2, 1, f);
+    fwrite(&sr, 4, 1, f); fwrite(&br, 4, 1, f);
+    fwrite(&align, 2, 1, f); fwrite(&bits, 2, 1, f);
+    fwrite("data", 1, 4, f); fwrite(&data_bytes, 4, 1, f);
+    int16_t *buf = (int16_t *)malloc((size_t)nsamples * sizeof(int16_t));
+    for (int i = 0; i < nsamples; i++) {
+        float v = pcm[i] * 32767.0f;
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32768.0f) v = -32768.0f;
+        buf[i] = (int16_t)v;
+    }
+    fwrite(buf, 2, (size_t)nsamples, f);
+    free(buf);
+    fclose(f);
+    return 0;
+}
+
+static int play_on_xreal(const float *pcm, int nsamples) {
+    const char *tmp = "/tmp/xrealtts_play.wav";
+    if (write_wav_s16_mono(tmp, pcm, nsamples) != 0) return -1;
+    void *lib = dlopen("libaudio.so", RTLD_LAZY);
+    if (!lib) lib = dlopen("/usr/lib/libaudio.so", RTLD_LAZY);
+    if (!lib) { fprintf(stderr, "[xrealtts] cannot dlopen libaudio.so\n"); return -1; }
+    int (*play_wav)(const char *) = (int (*)(const char *))dlsym(lib, "NRAudioPlayWavFile");
+    if (!play_wav) { fprintf(stderr, "[xrealtts] NRAudioPlayWavFile not found\n"); dlclose(lib); return -1; }
+    int r = play_wav(tmp);
+    /* Give audio_service time to finish playback */
+    int ms = (int)((double)nsamples / 48.0) + 150;
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+    unlink(tmp);
+    dlclose(lib);
+    return r;
+}
+
+static int parse_voice(const char *v) {
+    if (strcmp(v, "aidar") == 0) return 0;
+    if (strcmp(v, "baya") == 0) return 1;
+    if (strcmp(v, "kseniya") == 0) return 2;
+    if (strcmp(v, "eugene") == 0) return 3;
+    if (strcmp(v, "xenia") == 0) return 4;
+    return 4;
+}
+
+static void usage(void) {
+    fprintf(stderr,
+        "xrealtts - Offline Russian neural TTS (Silero v5.6 Q8 + stress.bin)\n"
+        "Usage: xrealtts [options] [text...]\n"
+        "  --model=PATH     path to silero_v56_q8.bin (default /usrdata/opt/var/tts/silero_v56_q8.bin)\n"
+        "  --stress=PATH    path to stress.bin (default /usrdata/opt/var/tts/stress.bin)\n"
+        "  --voice=NAME     aidar|baya|kseniya|eugene|xenia (default xenia)\n"
+        "  --threads=N      worker threads (default 4)\n"
+        "  --speed=F        speech speed multiplier (default 1.0)\n"
+        "  --freq=MHZ       CPU freq boost on glasses, 0=off (default 1272)\n"
+        "  --out=FILE.wav   save 48 kHz mono 16-bit WAV\n"
+        "  --play           play via XREAL libaudio.so\n"
+        "  --no-stress      skip stress.bin dictionary (use input text directly)\n");
+}
+
+int main(int argc, char **argv) {
+    const char *model_path  = "/usrdata/opt/var/tts/silero_v56_q8.bin";
+    const char *stress_path = "/usrdata/opt/var/tts/stress.bin";
+    const char *voice_name  = "xenia";
+    const char *out_path    = NULL;
+    int threads = 4, freq_mhz = 1272, do_play = 0, no_stress = 0;
+    float speed = 1.0f;
+
+    char text_buf[16384];
+    size_t tpos = 0;
+    text_buf[0] = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strncmp(argv[i], "--model=", 8) == 0) model_path = argv[i] + 8;
+        else if (strncmp(argv[i], "--stress=", 9) == 0) stress_path = argv[i] + 9;
+        else if (strncmp(argv[i], "--voice=", 8) == 0) voice_name = argv[i] + 8;
+        else if (strncmp(argv[i], "--threads=", 10) == 0) threads = atoi(argv[i] + 10);
+        else if (strncmp(argv[i], "--speed=", 8) == 0) speed = (float)atof(argv[i] + 8);
+        else if (strncmp(argv[i], "--freq=", 7) == 0) freq_mhz = atoi(argv[i] + 7);
+        else if (strncmp(argv[i], "--out=", 6) == 0) out_path = argv[i] + 6;
+        else if (strcmp(argv[i], "--play") == 0) do_play = 1;
+        else if (strcmp(argv[i], "--no-stress") == 0) no_stress = 1;
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(); return 0; }
+        else {
+            if (tpos > 0 && tpos + 2 < sizeof(text_buf)) text_buf[tpos++] = ' ';
+            size_t l = strlen(argv[i]);
+            if (tpos + l + 1 < sizeof(text_buf)) { memcpy(text_buf + tpos, argv[i], l); tpos += l; text_buf[tpos] = 0; }
+        }
+    }
+
+    if (tpos == 0) {
+        size_t n = fread(text_buf, 1, sizeof(text_buf) - 1, stdin);
+        text_buf[n] = 0;
+    }
+    if (text_buf[0] == 0) { usage(); return 1; }
+
+    boost_freq(freq_mhz);
+
+    double t0 = now_sec();
+    silero_t silero;
+    if (silero_open(&silero, model_path, threads) != 0) {
+        fprintf(stderr, "[xrealtts] failed to open model: %s\n", model_path);
+        return 1;
+    }
+    stress_dict_t sdict;
+    memset(&sdict, 0, sizeof(sdict));
+    if (!no_stress && stress_path[0]) {
+        if (stress_open(&sdict, stress_path) != 0) {
+            fprintf(stderr, "[xrealtts] warn: stress dict not found (%s), continuing without it\n", stress_path);
+        }
+    }
+    double t_load = now_sec() - t0;
+
+    /* Split input into sentences (by .!? or newline, max ~350 bytes per chunk) */
+    float *all_pcm = NULL;
+    int total_samples = 0;
+    int spk = parse_voice(voice_name);
+
+    double t_synth0 = now_sec();
+    const char *p = text_buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (!*p) break;
+        const char *start = p;
+        const char *end = p;
+        while (*p) {
+            char c = *p;
+            p++;
+            end = p;
+            if (c == '\n' || ((c == '.' || c == '!' || c == '?') && (*p == ' ' || *p == '\n' || *p == 0))) break;
+            if ((size_t)(end - start) > 350 && c == ' ') break;
+        }
+        char chunk[512];
+        size_t clen = (size_t)(end - start);
+        if (clen >= sizeof(chunk)) clen = sizeof(chunk) - 1;
+        memcpy(chunk, start, clen); chunk[clen] = 0;
+
+        char norm[1024];
+        if (no_stress) {
+            snprintf(norm, sizeof(norm), "%s", chunk);
+        } else {
+            normalize_and_stress(&sdict, chunk, norm, sizeof(norm));
+        }
+        int32_t ids[1024];
+        int nids = silero_tokenize(norm, ids, 1024);
+        if (nids <= 2) continue;
+
+        fprintf(stderr, "[xrealtts] text: %s\n", norm);
+        float *pcm = NULL;
+        int ns = silero_synthesize(&silero, ids, nids, spk, speed, &pcm);
+        if (ns > 0 && pcm) {
+            int pause = (total_samples > 0) ? (48000 / 5) : 0; /* 200 ms between sentences */
+            all_pcm = (float *)realloc(all_pcm, (size_t)(total_samples + pause + ns) * sizeof(float));
+            if (pause > 0) memset(all_pcm + total_samples, 0, (size_t)pause * sizeof(float));
+            memcpy(all_pcm + total_samples + pause, pcm, (size_t)ns * sizeof(float));
+            total_samples += pause + ns;
+            free(pcm);
+        }
+    }
+    double t_synth = now_sec() - t_synth0;
+    double audio_sec = (double)total_samples / 48000.0;
+    double rtf = (audio_sec > 0.0) ? (t_synth / audio_sec) : 0.0;
+    double rss = read_proc_mb("VmRSS:");
+    double hwm = read_proc_mb("VmHWM:");
+
+    fprintf(stderr, "[xrealtts] load=%.3fs synth=%.3fs audio=%.2fs RTF=%.3f threads=%d rss=%.1fMB hwm=%.1fMB (dp=%.2fs enc=%.2fs dec=%.2fs voc=%.2fs head=%.2fs)\n",
+            t_load, t_synth, audio_sec, rtf, threads, rss, hwm,
+            silero.prof_dp, silero.prof_enc, silero.prof_dec, silero.prof_voc, silero.prof_head);
+
+    if (out_path && total_samples > 0) {
+        if (write_wav_s16_mono(out_path, all_pcm, total_samples) == 0) {
+            fprintf(stderr, "[xrealtts] wrote %s\n", out_path);
+        }
+    }
+    if (do_play && total_samples > 0) {
+        play_on_xreal(all_pcm, total_samples);
+    }
+
+    free(all_pcm);
+    stress_close(&sdict);
+    silero_close(&silero);
+    return 0;
+}

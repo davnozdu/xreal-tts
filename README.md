@@ -1,0 +1,78 @@
+# xreal-tts — офлайн-синтез русской речи (TTS) для XREAL One Pro
+
+Самодостаточный нативный C99 + ARM64 NEON комбайн для озвучивания русского текста (в том числе ответов LLM) прямо на очках **XREAL One Pro** (`4× Cortex-A53`, `aarch64`, `glibc 2.25`, 238 МБ Linux RAM).
+
+- **Быстрее реального времени на CPU очков:** `RTF 0.63–0.70` (в 1,4–1,6× быстрее речи) при 48 кГц.
+- **Минимальная память:** пик **`VmHWM = 33,4 МБ`** (при бюджете 100 МБ), старт за **`1 мс`** (`mmap`).
+- **Все 5 оригинальных голосов Silero v5.6 RU без переобучения:** `xenia`, `aidar`, `baya`, `kseniya`, `eugene`.
+- **Встроенная подготовка текста:** нормализация чисел и пунктуации + быстрый `mmap`-словарь ударений и ёфикации `stress.bin` (`131 920` слов для `ё`, `19 660` исключений ударений; поиск за микросекунды без разбора в RAM).
+- **Ноль тяжёлых зависимостей:** бинарник весит **80 КБ**, не требует PyTorch, ONNX Runtime, ExecuTorch или Python.
+
+## Реальные замеры на XREAL One Pro
+
+Тестовая фраза (7,28 с речи, 48 кГц, голос `xenia`, 3 предложения с числами и ёфикацией):
+`«Привет! Сейчас 2026 год, на очках осталось 136 мегабайт. Всё работает локально, быстро и без интернета.»`
+
+| Режим CPU | Загрузка | Синтез | Аудио | **RTF** | `VmRSS` | **`VmHWM` (пик)** |
+|---|---:|---:|---:|---:|---:|---:|
+| **1272 МГц**, 4 потока | 0,001 с | 5,064 с | 7,28 с | **0,696** | 31,3 МБ | **33,4 МБ** |
+| **1584 МГц**, 4 потока | 0,001 с | 4,597 с | 7,28 с | **0,632** | 31,5 МБ | **33,4 МБ** |
+
+Разбивка времени (1584 МГц): `dur/pitch = 0,07 с`, `encoder = 0,18 с`, `decoder = 0,52 с`, `Vocos backbone = 3,52 с`, `head + iSTFT = 0,31 с`.
+
+## Как устроен комбайн
+
+1. **`export_model.py`** выгружает оригинальный `v5_6_ru.pt` в компактный `mmap`-файл `silero_v56_q8.bin` (**23,0 МиБ** вместо ~91 МБ fp32):
+   - Крупные матрицы весов (`encoder`, `decoder`, `Vocos ConvNeXt`, `head`) квантуются в per-row symmetric INT8 (`[-127, 127]` + `f32` scale на строку, SNR ~46 дБ на Vocos, корреляция формы волны с оригинальным PyTorch > 0,90).
+   - `dur_predictor`, `pitch_predictor`, `LayerNorm`, `Embedding`, `dwconv` и `bias` остаются в `fp32`.
+   - Удалён неиспользуемый в графе Silero v5.6 слой `decoder.shorten_layers.0` и обрезаны лишние хвосты `pos_encoder.pe`.
+2. **`silero.h`** — чистый C99 движок FastPitch + Vocos:
+   - 4×4 register-blocked ARM64 NEON GEMM с L2-тайлингом (`TB=32` кадра, ≤192 КБ в общем L2-кэше 4× Cortex-A53) и деквантизацией 4 строк весов в L1-кэш раз на блок.
+   - Параллельные потоки (`pthreads`) на GEMM, ConvNeXt `dwconv+LayerNorm`, быстрый `GELU` и `iSTFT`.
+3. **`fft2400.h`** — точный mixed-radix Stockham IRFFT на `N = 2400 = 5 × 5 × 3 × 2⁵` (`hop = 600`, `48 кГц`).
+4. **`stress.h`** — `mmap`-поиск по бинарному `stress.bin` (формат `RVSB` из `ruvoice-tts`) + нормализатор чисел и пунктуации.
+5. **`xrealtts.c`** — CLI, разгон CPU до 1272/1584 МГц с автовозвратом (`atexit`), сохранение WAV и прямой вывод в динамики очков через `libaudio.so` (`NRAudioPlayWavFile`).
+
+## Сборка и подготовка модели
+
+### 1. Экспорт весов Silero v5.6 (один раз на ПК/Mac)
+
+```sh
+curl -L -o v5_6_ru.pt https://models.silero.ai/models/tts/ru/v5_6_ru.pt
+python3 export_model.py v5_6_ru.pt silero_v56_q8.bin
+```
+
+По желанию положите рядом `stress.bin` (из `ruvoice-tts`) для автоматической ёфикации и словаря исключений ударений.
+
+### 2. Сборка бинарника
+
+```sh
+# Для XREAL One Pro (aarch64, glibc 2.25, Cortex-A53 NEON) — нужен zig
+./build.sh
+
+# Локально на macOS / Linux (для проверки)
+./build.sh --host
+```
+
+### 3. Запуск на очках
+
+Скопируйте `xrealtts`, `silero_v56_q8.bin` и `stress.bin` в `/usrdata/opt/var/tts/`:
+
+```sh
+# Сохранить в WAV
+/usrdata/opt/var/tts/xrealtts --voice=xenia --out=/tmp/out.wav "Привет! Всё работает локально."
+
+# Озвучить напрямую в динамики очков
+echo "Ответ от нейросети готов." | /usrdata/opt/var/tts/xrealtts --voice=aidar --play
+
+# Максимальная скорость (1584 МГц)
+/usrdata/opt/var/tts/xrealtts --freq=1584 --threads=4 --voice=xenia --play "Готово!"
+```
+
+Доступные голоса: `xenia`, `aidar`, `baya`, `kseniya`, `eugene`.
+
+## Лицензии
+
+- Исходный код `xreal-tts` (`*.c`, `*.h`, `export_model.py`, `build.sh`): **MIT**.
+- Веса модели **Silero TTS v5.6** (`v5_6_ru.pt` → `silero_v56_q8.bin`) распространяются авторами Silero по лицензии **CC BY-NC-SA 4.0** и в репозиторий не включаются.
+- Словарь `stress.bin` собирается из ресурсов `ruvoice-tts` (см. лицензии в `ruvoice-tts`).

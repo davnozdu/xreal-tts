@@ -1,0 +1,8 @@
+xrealtts
+xrealtts-host
+*.bin
+*.pt
+*.wav
+*.npy
+__pycache__/
+.DS_Store
