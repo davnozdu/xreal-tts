@@ -656,6 +656,13 @@ static int silero_synthesize(silero_t *s, const int32_t *ids, int N, int spk, fl
         d /= speed;
         int di = (int)roundf(d);
         if (i == 0 && di > 5) di = 5;
+        /* Ensure natural punctuation pauses inside multi-sentence chunks (1 frame = 12.5 ms):
+         * id 3='!', 5=',', 7='.', 8=':', 9=';', 10='?', 45='…' */
+        if (i > 0 && i < N - 2) {
+            int id = ids[i];
+            if ((id == 3 || id == 7 || id == 10 || id == 45) && di < 32) di = 32; /* >= 400 ms */
+            else if ((id == 5 || id == 8 || id == 9) && di < 14) di = 14;         /* >= 175 ms */
+        }
         dur[i] = di;
         T += di;
     }

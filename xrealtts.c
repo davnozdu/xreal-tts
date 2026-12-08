@@ -149,7 +149,7 @@ int main(int argc, char **argv) {
     const char *voice_name  = "xenia";
     const char *out_path    = NULL;
     int threads = 4, freq_mhz = 1272, do_play = 0, no_stress = 0;
-    float speed = 0.90f;
+    float speed = 0.95f;
 
     char text_buf[16384];
     size_t tpos = 0;
@@ -216,7 +216,8 @@ int main(int argc, char **argv) {
     }
     double t_load = now_sec() - t0;
 
-    /* Split input into sentences (by .!? or newline, max ~350 bytes per chunk) */
+    /* Group sentences into natural chunks up to ~450 bytes (split on newline or sentence boundary >350B)
+     * so Silero v5.6 generates full prosody and natural punctuation pauses across sentences. */
     float *all_pcm = NULL;
     int total_samples = 0;
     int spk = parse_voice(voice_name);
@@ -227,14 +228,24 @@ int main(int argc, char **argv) {
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
         if (!*p) break;
         const char *start = p;
-        const char *end = p;
+        const char *last_sent_end = NULL;
+        const char *last_space = NULL;
         while (*p) {
             char c = *p;
             p++;
-            end = p;
-            if (c == '\n' || ((c == '.' || c == '!' || c == '?') && (*p == ' ' || *p == '\n' || *p == 0))) break;
-            if ((size_t)(end - start) > 350 && c == ' ') break;
+            if (c == '\n') { last_sent_end = p; break; }
+            if ((c == '.' || c == '!' || c == '?') && (*p == ' ' || *p == '\n' || *p == 0)) {
+                last_sent_end = p;
+                if ((size_t)(p - start) >= 350) break;
+            }
+            if (c == ' ') last_space = p;
+            if ((size_t)(p - start) >= 480) {
+                if (last_sent_end) p = last_sent_end;
+                else if (last_space) p = last_space;
+                break;
+            }
         }
+        const char *end = p;
         char chunk[512];
         size_t clen = (size_t)(end - start);
         if (clen >= sizeof(chunk)) clen = sizeof(chunk) - 1;
@@ -254,7 +265,7 @@ int main(int argc, char **argv) {
         float *pcm = NULL;
         int ns = silero_synthesize(&silero, ids, nids, spk, speed, &pcm);
         if (ns > 0 && pcm) {
-            int pause = (total_samples > 0) ? (48000 / 5) : 0; /* 200 ms between sentences */
+            int pause = (total_samples > 0) ? (48000 * 45 / 100) : 0; /* 450 ms between chunks */
             all_pcm = (float *)realloc(all_pcm, (size_t)(total_samples + pause + ns) * sizeof(float));
             if (pause > 0) memset(all_pcm + total_samples, 0, (size_t)pause * sizeof(float));
             memcpy(all_pcm + total_samples + pause, pcm, (size_t)ns * sizeof(float));
