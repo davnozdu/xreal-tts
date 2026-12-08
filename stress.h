@@ -21,6 +21,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Forward declaration for neural_accent_vowel */
+static int utf8_encode(uint32_t cp, char *out);
+
 typedef struct {
     const uint8_t *base;
     uint32_t n;
@@ -28,11 +31,97 @@ typedef struct {
     const uint8_t *data;
 } rvsb_table_t;
 
+/* Forward declaration for neural_accent_vowel */
+static int utf8_encode(uint32_t cp, char *out);
+
 typedef struct {
     void *map;
     size_t size;
     rvsb_table_t tbl[6]; /* 0:exceptions, 1:homodict, 2:bert, 3:phrases, 4:gram, 5:yo */
+    /* Optional built-in Silero neural accentor (loaded from silero_v56_q8.bin) */
+    uint32_t ng_count;
+    uint32_t unk_id;
+    float emb_scale;
+    const uint32_t *ng_offs;
+    const uint8_t *ng_data;
+    const int8_t *emb_q8;
+    const float *w[4];
+    const float *b[4];
 } stress_dict_t;
+
+static int acc_find_ngram(const stress_dict_t *d, const char *key, size_t klen) {
+    uint32_t lo = 0, hi = d->ng_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        uint32_t o0 = d->ng_offs[mid], o1 = d->ng_offs[mid + 1];
+        size_t rklen = (size_t)(o1 - o0);
+        const uint8_t *rk = d->ng_data + o0;
+        size_t mlen = klen < rklen ? klen : rklen;
+        int cmp = memcmp(key, rk, mlen);
+        if (cmp == 0) cmp = (klen < rklen) ? -1 : (klen > rklen ? 1 : 0);
+        if (cmp == 0) return (int)mid;
+        if (cmp < 0) hi = mid; else lo = mid + 1;
+    }
+    return -1;
+}
+
+/* Predict 0-based stressed vowel index using Silero's FastText EmbeddingBag + 4-layer MLP. */
+static int neural_accent_vowel(const stress_dict_t *d, const uint32_t *low, int ncp) {
+    if (!d || !d->ng_offs || d->ng_count == 0) return -1;
+    /* Build "<word>" as codepoints & UTF-8 byte offsets */
+    char buf[512];
+    int boff[132];
+    int m = 0, bpos = 0;
+    boff[m++] = 0; buf[bpos++] = '<';
+    for (int i = 0; i < ncp && m < 129 && bpos < 504; i++) {
+        boff[m++] = bpos;
+        bpos += utf8_encode(low[i], buf + bpos);
+    }
+    boff[m++] = bpos; buf[bpos++] = '>';
+    boff[m] = bpos;
+    int total_chars = m; /* ncp + 2 */
+
+    float emb[16];
+    memset(emb, 0, sizeof(emb));
+    int hits = 0;
+    for (int i = 0; i < total_chars; i++) {
+        for (int j = i + 1; j <= total_chars; j++) {
+            int idx = acc_find_ngram(d, buf + boff[i], (size_t)(boff[j] - boff[i]));
+            if (idx >= 0) {
+                const int8_t *row = d->emb_q8 + (size_t)idx * 16;
+                for (int k = 0; k < 16; k++) emb[k] += (float)row[k];
+                hits++;
+            }
+        }
+    }
+    if (hits == 0) {
+        const int8_t *row = d->emb_q8 + (size_t)d->unk_id * 16;
+        for (int k = 0; k < 16; k++) emb[k] = (float)row[k];
+        hits = 1;
+    }
+    float sc = d->emb_scale / (float)hits;
+    for (int k = 0; k < 16; k++) emb[k] *= sc;
+
+    /* 4-layer MLP: 16 -> 64 -> 128 -> 64 -> 10 (ReLU on hidden layers) */
+    static const int dims[5] = { 16, 64, 128, 64, 10 };
+    float a[128], b[128];
+    memcpy(a, emb, 16 * sizeof(float));
+    for (int l = 0; l < 4; l++) {
+        int in_d = dims[l], out_d = dims[l + 1];
+        const float *W = d->w[l], *B = d->b[l];
+        for (int o = 0; o < out_d; o++) {
+            float sum = B[o];
+            const float *wr = W + (size_t)o * in_d;
+            for (int k = 0; k < in_d; k++) sum += wr[k] * a[k];
+            if (l < 3 && sum < 0.0f) sum = 0.0f;
+            b[o] = sum;
+        }
+        memcpy(a, b, (size_t)out_d * sizeof(float));
+    }
+    int best = 0;
+    for (int o = 1; o < 10; o++) if (a[o] > a[best]) best = o;
+    return best;
+}
 
 static uint32_t rd_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -146,11 +235,11 @@ static void append_str(char *dst, size_t *pos, size_t cap, const char *s) {
 }
 
 static void ru_num_under1000(uint32_t n, int fem, char *dst, size_t *pos, size_t cap) {
-    static const char *h[] = {"","сто","двести","триста","четыреста","пятьсот","шестьсот","семьсот","восемьсот","девятьсот"};
-    static const char *t[] = {"","","двадцать","тридцать","сорок","пятьдесят","шестьдесят","семьдесят","восемьдесят","девяносто"};
-    static const char *te[] = {"десять","одиннадцать","двенадцать","тринадцать","четырнадцать","пятнадцать","шестнадцать","семнадцать","восемнадцать","девятнадцать"};
-    static const char *om[] = {"","один","два","три","четыре","пять","шесть","семь","восемь","девять"};
-    static const char *of[] = {"","одна","две","три","четыре","пять","шесть","семь","восемь","девять"};
+    static const char *h[] = {"","ст+о","дв+ести","тр+иста","чет+ыреста","пятьс+от","шестьс+от","семьс+от","восемьс+от","девятьс+от"};
+    static const char *t[] = {"","","дв+адцать","тр+идцать","с+орок","пятьдес+ят","шестьдес+ят","с+емьдесят","в+осемьдесят","девян+осто"};
+    static const char *te[] = {"д+есять","од+иннадцать","двен+адцать","трин+адцать","чет+ырнадцать","пятн+адцать","шестн+адцать","семн+адцать","восемн+адцать","девятн+адцать"};
+    static const char *om[] = {"","од+ин","дв+а","тр+и","чет+ыре","п+ять","ш+есть","с+емь","в+осемь","д+евять"};
+    static const char *of[] = {"","одн+а","дв+е","тр+и","чет+ыре","п+ять","ш+есть","с+емь","в+осемь","д+евять"};
     if (n >= 100) { append_str(dst, pos, cap, h[n / 100]); n %= 100; if (n) append_str(dst, pos, cap, " "); }
     if (n >= 20) { append_str(dst, pos, cap, t[n / 10]); n %= 10; if (n) append_str(dst, pos, cap, " "); }
     if (n >= 10) { append_str(dst, pos, cap, te[n - 10]); return; }
@@ -158,19 +247,19 @@ static void ru_num_under1000(uint32_t n, int fem, char *dst, size_t *pos, size_t
 }
 
 static void ru_number(uint64_t n, char *dst, size_t *pos, size_t cap) {
-    if (n == 0) { append_str(dst, pos, cap, "ноль"); return; }
+    if (n == 0) { append_str(dst, pos, cap, "н+оль"); return; }
     if (n >= 1000000) {
         uint32_t m = (uint32_t)(n / 1000000); n %= 1000000;
         ru_num_under1000(m, 0, dst, pos, cap);
         uint32_t m10 = m % 10, m100 = m % 100;
-        append_str(dst, pos, cap, (m10 == 1 && m100 != 11) ? " миллион" : (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) ? " миллиона" : " миллионов");
+        append_str(dst, pos, cap, (m10 == 1 && m100 != 11) ? " милли+он" : (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) ? " милли+она" : " милли+онов");
         if (n) append_str(dst, pos, cap, " ");
     }
     if (n >= 1000) {
         uint32_t k = (uint32_t)(n / 1000); n %= 1000;
         ru_num_under1000(k, 1, dst, pos, cap);
         uint32_t k10 = k % 10, k100 = k % 100;
-        append_str(dst, pos, cap, (k10 == 1 && k100 != 11) ? " тысяча" : (k10 >= 2 && k10 <= 4 && (k100 < 12 || k100 > 14)) ? " тысячи" : " тысяч");
+        append_str(dst, pos, cap, (k10 == 1 && k100 != 11) ? " т+ысяча" : (k10 >= 2 && k10 <= 4 && (k100 < 12 || k100 > 14)) ? " т+ысячи" : " т+ысяч");
         if (n) append_str(dst, pos, cap, " ");
     }
     if (n > 0) ru_num_under1000((uint32_t)n, 0, dst, pos, cap);
@@ -193,7 +282,7 @@ static void process_word(const stress_dict_t *dict, const char *word, size_t wle
         ncp++;
         i += (size_t)step;
     }
-    if (!dict || !dict->map || has_plus) {
+    if (!dict || (!dict->map && !dict->ng_offs) || has_plus) {
         for (int k = 0; k < ncp; k++) {
             char tmp[8]; int l = utf8_encode(low[k], tmp); tmp[l] = 0;
             append_str(out, opos, ocap, tmp);
@@ -206,12 +295,11 @@ static void process_word(const stress_dict_t *dict, const char *word, size_t wle
     for (int k = 0; k < ncp; k++) lpos += (size_t)utf8_encode(low[k], lkey + lpos);
     lkey[lpos] = 0;
 
-    /* 1. Safe yo restoration (table 5) */
-    if (!has_yo) {
+    /* 1. Safe yo restoration (table 5 from stress.bin) */
+    if (!has_yo && dict->map) {
         size_t vlen = 0;
         const uint8_t *v = rvsb_find(&dict->tbl[5], lkey, lpos, &vlen);
         if (!v && orig[0] != low[0]) {
-            /* Try capitalized form for proper nouns */
             char ckey[256]; size_t cpos = 0;
             for (int k = 0; k < ncp; k++) cpos += (size_t)utf8_encode(orig[k], ckey + cpos);
             ckey[cpos] = 0;
@@ -232,14 +320,32 @@ static void process_word(const stress_dict_t *dict, const char *word, size_t wle
         }
     }
 
-    /* 2. Exceptions stress dictionary (table 0): place '+' BEFORE stressed vowel */
+    /* 2. Collect vowel positions */
+    int vpos[32], nv = 0;
+    int yo_pos = -1;
+    for (int k = 0; k < ncp && nv < 32; k++) {
+        if (low[k] == 0x0451) yo_pos = k;
+        if (is_ru_vowel(low[k])) vpos[nv++] = k;
+    }
+
+    /* 3. Determine stressed vowel: ё -> exceptions dict -> Silero neural accentor */
     int stress_pos = -1;
-    if (!has_yo) {
-        size_t vlen = 0;
-        const uint8_t *v = rvsb_find(&dict->tbl[0], lkey, lpos, &vlen);
-        if (v && vlen >= 4) {
-            int32_t p0 = (int32_t)rd_u32(v);
-            if (p0 >= 0 && p0 < ncp && is_ru_vowel(low[p0])) stress_pos = p0;
+    if (yo_pos >= 0) {
+        stress_pos = yo_pos;
+    } else if (nv == 1) {
+        stress_pos = vpos[0];
+    } else if (nv >= 2) {
+        if (dict->map) {
+            size_t vlen = 0;
+            const uint8_t *v = rvsb_find(&dict->tbl[0], lkey, lpos, &vlen);
+            if (v && vlen >= 4) {
+                int32_t p0 = (int32_t)rd_u32(v);
+                if (p0 >= 0 && p0 < ncp && is_ru_vowel(low[p0])) stress_pos = p0;
+            }
+        }
+        if (stress_pos < 0 && dict->ng_offs) {
+            int cls = neural_accent_vowel(dict, low, ncp);
+            if (cls >= 0 && cls < nv) stress_pos = vpos[cls];
         }
     }
 

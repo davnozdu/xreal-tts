@@ -147,6 +147,40 @@ def main():
     tensors["voc.hd_b"] = (hd.out.bias.detach().cpu().numpy(), False)
     tensors["voc.win"] = (hd.istft.window.detach().cpu().numpy(), False)
 
+    # 6. Silero built-in neural accentor (FastText EmbeddingBag + 4-layer MLP, ~3.5 MB)
+    acc = pk.accentor.accentor.model
+    nd = acc.embedding.ngram_dict
+    emb_w = acc.embedding.weight.detach().cpu().numpy().astype(np.float32)  # (N, 16)
+    sorted_items = sorted(nd.items(), key=lambda kv: kv[0].encode("utf-8"))
+    ng_data = bytearray()
+    ng_offs = np.zeros(len(sorted_items) + 1, dtype=np.uint32)
+    reordered_emb = np.zeros_like(emb_w)
+    unk_sorted_id = 0
+    for idx, (gram, old_id) in enumerate(sorted_items):
+        if gram == "UNK":
+            unk_sorted_id = idx
+        b = gram.encode("utf-8")
+        ng_offs[idx] = len(ng_data)
+        ng_data.extend(b)
+        reordered_emb[idx] = emb_w[old_id]
+    ng_offs[len(sorted_items)] = len(ng_data)
+
+    # Quantize accentor embedding to global symmetric int8 (126523 x 16 = 2.0 MB!)
+    emb_scale = float(np.max(np.abs(reordered_emb)) / 127.0)
+    emb_q8 = np.clip(np.round(reordered_emb / emb_scale), -127, 127).astype(np.int8)
+
+    # Store raw byte arrays as uint32/int8 packed in F32-typed blobs (raw bytes accessed directly)
+    tensors["acc.ng_offs"] = (ng_offs.view(np.float32), False)
+    pad_len = (4 - (len(ng_data) % 4)) % 4
+    ng_data.extend(b"\x00" * pad_len)
+    tensors["acc.ng_data"] = (np.frombuffer(bytes(ng_data), dtype=np.float32), False)
+    tensors["acc.emb_q8"] = (np.frombuffer(emb_q8.tobytes(), dtype=np.float32), False)
+    tensors["acc.meta"] = (np.array([len(sorted_items), unk_sorted_id, emb_scale], dtype=np.float32), False)
+    for li, layer_idx in enumerate([0, 2, 4, 6]):
+        lin = getattr(acc.stress_clf, str(layer_idx))
+        tensors[f"acc.w{li}"] = (lin.weight.detach().cpu().numpy(), False)
+        tensors[f"acc.b{li}"] = (lin.bias.detach().cpu().numpy(), False)
+
     # Pack binary file
     items = []
     q8_bytes = 0

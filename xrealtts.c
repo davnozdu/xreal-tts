@@ -149,7 +149,7 @@ int main(int argc, char **argv) {
     const char *voice_name  = "xenia";
     const char *out_path    = NULL;
     int threads = 4, freq_mhz = 1272, do_play = 0, no_stress = 0;
-    float speed = 1.0f;
+    float speed = 0.90f;
 
     char text_buf[16384];
     size_t tpos = 0;
@@ -189,9 +189,29 @@ int main(int argc, char **argv) {
     }
     stress_dict_t sdict;
     memset(&sdict, 0, sizeof(sdict));
-    if (!no_stress && stress_path[0]) {
-        if (stress_open(&sdict, stress_path) != 0) {
-            fprintf(stderr, "[xrealtts] warn: stress dict not found (%s), continuing without it\n", stress_path);
+    if (!no_stress) {
+        if (stress_path[0] && stress_open(&sdict, stress_path) != 0) {
+            fprintf(stderr, "[xrealtts] warn: stress.bin not found (%s), using built-in neural accentor only\n", stress_path);
+        }
+        /* Attach built-in Silero neural accentor from silero_v56_q8.bin */
+        for (uint32_t i = 0; i < silero.num_tensors; i++) {
+            if (strcmp(silero.entries[i].name, "acc.meta") == 0) {
+                const float *meta = (const float *)silero_get(&silero, "acc.meta").data;
+                sdict.ng_count  = (uint32_t)meta[0];
+                sdict.unk_id    = (uint32_t)meta[1];
+                sdict.emb_scale = meta[2];
+                sdict.ng_offs   = (const uint32_t *)silero_get(&silero, "acc.ng_offs").data;
+                sdict.ng_data   = (const uint8_t *)silero_get(&silero, "acc.ng_data").data;
+                sdict.emb_q8    = (const int8_t *)silero_get(&silero, "acc.emb_q8").data;
+                for (int l = 0; l < 4; l++) {
+                    char wn[16], bn[16];
+                    snprintf(wn, sizeof(wn), "acc.w%d", l);
+                    snprintf(bn, sizeof(bn), "acc.b%d", l);
+                    sdict.w[l] = (const float *)silero_get(&silero, wn).data;
+                    sdict.b[l] = (const float *)silero_get(&silero, bn).data;
+                }
+                break;
+            }
         }
     }
     double t_load = now_sec() - t0;
