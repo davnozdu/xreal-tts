@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -101,7 +103,49 @@ static int write_wav_s16_mono(const char *path, const float *pcm, int nsamples) 
     return 0;
 }
 
+/* Play 48 kHz mono float PCM via xreal_audiod mixer (/tmp/xreal-audiod-mix.sock,
+ * raw stereo s32le 48 kHz) so game/video audio is never interrupted!
+ * Falls back to NRAudioPlayWavFile if xreal_audiod is not running. */
+static int play_via_audiod_mix(const float *pcm, int nsamples) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, "/tmp/xreal-audiod-mix.sock", sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    /* Stream in 1024-frame (21.3 ms) stereo s32le chunks */
+    int32_t buf[2048];
+    int pos = 0;
+    while (pos < nsamples) {
+        int n = nsamples - pos;
+        if (n > 1024) n = 1024;
+        for (int i = 0; i < n; i++) {
+            float v = pcm[pos + i];
+            if (v > 1.0f) v = 1.0f;
+            if (v < -1.0f) v = -1.0f;
+            int32_t s = (int32_t)(v * 2147483000.0f);
+            buf[i * 2 + 0] = s;
+            buf[i * 2 + 1] = s;
+        }
+        const uint8_t *p = (const uint8_t *)buf;
+        size_t left = (size_t)n * 8u;
+        while (left > 0) {
+            ssize_t w = write(fd, p, left);
+            if (w <= 0) { close(fd); return -1; }
+            p += w; left -= (size_t)w;
+        }
+        pos += n;
+    }
+    close(fd);
+    return 0;
+}
+
 static int play_on_xreal_slot(const float *pcm, int nsamples, int slot) {
+    if (play_via_audiod_mix(pcm, nsamples) == 0) return 0;
     char tmp[64];
     snprintf(tmp, sizeof(tmp), "/tmp/xrealtts_play_%d.wav", slot & 1);
     if (write_wav_s16_mono(tmp, pcm, nsamples) != 0) return -1;
