@@ -304,11 +304,115 @@ static inline void gemm4x4_f32(const float *w0, const float *w1, const float *w2
     }
 }
 
+/* Quantize one FP32 activation row x[K] -> symmetric INT8 q[K], returning scale = max_abs/127. */
+static inline float quantize_row_f32_i8(const float *x, int8_t *q, int K) {
+    float maxv = 0.0f;
+    int k = 0;
+#ifdef __ARM_NEON
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    for (; k + 4 <= K; k += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(x + k)));
+    maxv = vmaxvq_f32(vmax);
+#endif
+    for (; k < K; k++) { float a = fabsf(x[k]); if (a > maxv) maxv = a; }
+    if (maxv < 1e-8f) { memset(q, 0, (size_t)K); return 0.0f; }
+    float scale = maxv / 127.0f;
+    float inv = 127.0f / maxv;
+    k = 0;
+#ifdef __ARM_NEON
+    float32x4_t vinv = vdupq_n_f32(inv);
+    for (; k + 16 <= K; k += 16) {
+        int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k),      vinv));
+        int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k + 4),  vinv));
+        int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k + 8),  vinv));
+        int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k + 12), vinv));
+        int16x8_t s01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+        int16x8_t s23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+        vst1q_s8(q + k, vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)));
+    }
+#endif
+    for (; k < K; k++) {
+        int v = (int)lrintf(x[k] * inv);
+        if (v > 127) v = 127; else if (v < -127) v = -127;
+        q[k] = (int8_t)v;
+    }
+    return scale;
+}
+
+/* 4x4 INT8 x INT8 -> INT32 NEON microkernel (ARMv8.0 Cortex-A53: vmull_s8 + vmlal_s8 + vpadalq_s16).
+ * Computes 256 MACs per 8x 128-bit vector loads (4x higher arithmetic density than FP32)!
+ * Safe from int16 overflow: max |127*127 + 127*127| = 32258 < 32767. */
+static inline void gemm4x4_i8(const int8_t *w0, const int8_t *w1, const int8_t *w2, const int8_t *w3,
+                              const int8_t *x0, const int8_t *x1, const int8_t *x2, const int8_t *x3,
+                              int K, int32_t out[4][4]) {
+    int k = 0;
+#ifdef __ARM_NEON
+    int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0), c02 = vdupq_n_s32(0), c03 = vdupq_n_s32(0);
+    int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0), c12 = vdupq_n_s32(0), c13 = vdupq_n_s32(0);
+    int32x4_t c20 = vdupq_n_s32(0), c21 = vdupq_n_s32(0), c22 = vdupq_n_s32(0), c23 = vdupq_n_s32(0);
+    int32x4_t c30 = vdupq_n_s32(0), c31 = vdupq_n_s32(0), c32 = vdupq_n_s32(0), c33 = vdupq_n_s32(0);
+    for (; k + 16 <= K; k += 16) {
+        int8x16_t vw0 = vld1q_s8(w0 + k), vw1 = vld1q_s8(w1 + k);
+        int8x16_t vw2 = vld1q_s8(w2 + k), vw3 = vld1q_s8(w3 + k);
+        int8x8_t w0l = vget_low_s8(vw0), w0h = vget_high_s8(vw0);
+        int8x8_t w1l = vget_low_s8(vw1), w1h = vget_high_s8(vw1);
+        int8x8_t w2l = vget_low_s8(vw2), w2h = vget_high_s8(vw2);
+        int8x8_t w3l = vget_low_s8(vw3), w3h = vget_high_s8(vw3);
+
+        #define MAC4(vx, a0, a1, a2, a3) do { \
+            int8x8_t xl = vget_low_s8(vx), xh = vget_high_s8(vx); \
+            a0 = vpadalq_s16(a0, vmlal_s8(vmull_s8(xl, w0l), xh, w0h)); \
+            a1 = vpadalq_s16(a1, vmlal_s8(vmull_s8(xl, w1l), xh, w1h)); \
+            a2 = vpadalq_s16(a2, vmlal_s8(vmull_s8(xl, w2l), xh, w2h)); \
+            a3 = vpadalq_s16(a3, vmlal_s8(vmull_s8(xl, w3l), xh, w3h)); \
+        } while (0)
+
+        int8x16_t vx0 = vld1q_s8(x0 + k); MAC4(vx0, c00, c01, c02, c03);
+        int8x16_t vx1 = vld1q_s8(x1 + k); MAC4(vx1, c10, c11, c12, c13);
+        int8x16_t vx2 = vld1q_s8(x2 + k); MAC4(vx2, c20, c21, c22, c23);
+        int8x16_t vx3 = vld1q_s8(x3 + k); MAC4(vx3, c30, c31, c32, c33);
+        #undef MAC4
+    }
+    out[0][0] = vaddvq_s32(c00); out[0][1] = vaddvq_s32(c01); out[0][2] = vaddvq_s32(c02); out[0][3] = vaddvq_s32(c03);
+    out[1][0] = vaddvq_s32(c10); out[1][1] = vaddvq_s32(c11); out[1][2] = vaddvq_s32(c12); out[1][3] = vaddvq_s32(c13);
+    out[2][0] = vaddvq_s32(c20); out[2][1] = vaddvq_s32(c21); out[2][2] = vaddvq_s32(c22); out[2][3] = vaddvq_s32(c23);
+    out[3][0] = vaddvq_s32(c30); out[3][1] = vaddvq_s32(c31); out[3][2] = vaddvq_s32(c32); out[3][3] = vaddvq_s32(c33);
+#else
+    memset(out, 0, 16 * sizeof(int32_t));
+#endif
+    for (; k < K; k++) {
+        int32_t fw0 = w0[k], fw1 = w1[k], fw2 = w2[k], fw3 = w3[k];
+        int32_t fx0 = x0[k], fx1 = x1[k], fx2 = x2[k], fx3 = x3[k];
+        out[0][0] += fx0*fw0; out[0][1] += fx0*fw1; out[0][2] += fx0*fw2; out[0][3] += fx0*fw3;
+        out[1][0] += fx1*fw0; out[1][1] += fx1*fw1; out[1][2] += fx1*fw2; out[1][3] += fx1*fw3;
+        out[2][0] += fx2*fw0; out[2][1] += fx2*fw1; out[2][2] += fx2*fw2; out[2][3] += fx2*fw3;
+        out[3][0] += fx3*fw0; out[3][1] += fx3*fw1; out[3][2] += fx3*fw2; out[3][3] += fx3*fw3;
+    }
+}
+
+static inline int32_t dot1_i8(const int8_t *w, const int8_t *x, int K) {
+    int k = 0;
+#ifdef __ARM_NEON
+    int32x4_t acc = vdupq_n_s32(0);
+    for (; k + 16 <= K; k += 16) {
+        int8x16_t vw = vld1q_s8(w + k), vx = vld1q_s8(x + k);
+        acc = vpadalq_s16(acc, vmlal_s8(vmull_s8(vget_low_s8(vx), vget_low_s8(vw)),
+                                        vget_high_s8(vx), vget_high_s8(vw)));
+    }
+    int32_t s = vaddvq_s32(acc);
+#else
+    int32_t s = 0;
+#endif
+    for (; k < K; k++) s += (int32_t)w[k] * (int32_t)x[k];
+    return s;
+}
+
 /* Linear: X (T, In) -> Y (T, Out), W (Out, In) [Q8 or F32], B (Out) [F32]
- * Dequantizes 4 rows of W ONCE into an L1-resident tile buffer, then sweeps all T frames
- * with the 4x4 register-blocked NEON microkernel! */
+ * When W is Q8 and use_i8_act=1: uses pre-quantized INT8 activations + 4x4 INT8 NEON GEMM!
+ * When W is Q8 and use_i8_act=0 (e.g. vocoder head): uses FP32 activations for max SNR. */
 typedef struct {
     const float *x;
+    const int8_t *xq;
+    const float *xs;
     float *y;
     tensor_t w;
     const float *b;
@@ -320,11 +424,64 @@ static void linear_worker(int tid, int nt, void *vctx) {
     int o0 = (c->Out * tid) / nt;
     int o1 = (c->Out * (tid + 1)) / nt;
     int T = c->T, In = c->In, Out = c->Out;
+
+    /* Fast path: INT8 weights x INT8 activations -> INT32 (zero weight dequant, 4x less RAM traffic!) */
+    if (c->w.dtype == XTTS_DTYPE_Q8 && c->xq) {
+        const int8_t *W = (const int8_t *)c->w.data;
+        const float *WS = c->w.scales;
+        const int TB = 64; /* 64 * 1536 * 1B = 96 KB -> fits easily in shared L2 cache! */
+        for (int tb = 0; tb < T; tb += TB) {
+            int te = tb + TB; if (te > T) te = T;
+            int o = o0;
+            for (; o + 4 <= o1; o += 4) {
+                const int8_t *w0 = W + (size_t)(o + 0) * In;
+                const int8_t *w1 = W + (size_t)(o + 1) * In;
+                const int8_t *w2 = W + (size_t)(o + 2) * In;
+                const int8_t *w3 = W + (size_t)(o + 3) * In;
+                float ws0 = WS[o + 0], ws1 = WS[o + 1], ws2 = WS[o + 2], ws3 = WS[o + 3];
+                float b0 = c->b ? c->b[o + 0] : 0.0f;
+                float b1 = c->b ? c->b[o + 1] : 0.0f;
+                float b2 = c->b ? c->b[o + 2] : 0.0f;
+                float b3 = c->b ? c->b[o + 3] : 0.0f;
+                int t = tb;
+                for (; t + 4 <= te; t += 4) {
+                    int32_t r[4][4];
+                    gemm4x4_i8(w0, w1, w2, w3,
+                               c->xq + (size_t)(t + 0) * In, c->xq + (size_t)(t + 1) * In,
+                               c->xq + (size_t)(t + 2) * In, c->xq + (size_t)(t + 3) * In,
+                               In, r);
+                    for (int ti = 0; ti < 4; ti++) {
+                        float xsc = c->xs[t + ti];
+                        float *yt = c->y + (size_t)(t + ti) * Out + o;
+                        yt[0] = b0 + (float)r[ti][0] * (ws0 * xsc);
+                        yt[1] = b1 + (float)r[ti][1] * (ws1 * xsc);
+                        yt[2] = b2 + (float)r[ti][2] * (ws2 * xsc);
+                        yt[3] = b3 + (float)r[ti][3] * (ws3 * xsc);
+                    }
+                }
+                for (; t < te; t++) {
+                    const int8_t *xt = c->xq + (size_t)t * In;
+                    float xsc = c->xs[t];
+                    float *yt = c->y + (size_t)t * Out + o;
+                    yt[0] = b0 + (float)dot1_i8(w0, xt, In) * (ws0 * xsc);
+                    yt[1] = b1 + (float)dot1_i8(w1, xt, In) * (ws1 * xsc);
+                    yt[2] = b2 + (float)dot1_i8(w2, xt, In) * (ws2 * xsc);
+                    yt[3] = b3 + (float)dot1_i8(w3, xt, In) * (ws3 * xsc);
+                }
+            }
+            for (; o < o1; o++) {
+                const int8_t *w0 = W + (size_t)o * In;
+                float ws0 = WS[o], b0 = c->b ? c->b[o] : 0.0f;
+                for (int t = tb; t < te; t++) {
+                    c->y[(size_t)t * Out + o] = b0 + (float)dot1_i8(w0, c->xq + (size_t)t * In, In) * (ws0 * c->xs[t]);
+                }
+            }
+        }
+        return;
+    }
+
     int is_q8 = (c->w.dtype == XTTS_DTYPE_Q8);
     float *wb = is_q8 ? (float *)malloc((size_t)4 * In * sizeof(float)) : NULL;
-
-    /* Block T in chunks of TB=32 so x[tb..tb+TB] (<=192 KB) stays hot in shared L2 cache
-     * across all 4 Cortex-A53 cores instead of streaming from DRAM on every output channel! */
     const int TB = 32;
     for (int tb = 0; tb < T; tb += TB) {
         int te = tb + TB;
@@ -392,9 +549,40 @@ static void linear_worker(int tid, int nt, void *vctx) {
     free(wb);
 }
 
+typedef struct {
+    const float *x;
+    int8_t *xq;
+    float *xs;
+    int T, In;
+} quant_ctx_t;
+
+static void quant_worker(int tid, int nt, void *vctx) {
+    quant_ctx_t *q = (quant_ctx_t *)vctx;
+    int t0 = (q->T * tid) / nt;
+    int t1 = (q->T * (tid + 1)) / nt;
+    for (int t = t0; t < t1; t++) {
+        q->xs[t] = quantize_row_f32_i8(q->x + (size_t)t * q->In, q->xq + (size_t)t * q->In, q->In);
+    }
+}
+
+static void linear_run_ex(silero_t *s, const float *x, float *y, tensor_t w, const float *b, int T, int use_i8_act) {
+    int In = (int)w.cols, Out = (int)w.rows;
+    if (w.dtype == XTTS_DTYPE_Q8 && use_i8_act && In >= 64) {
+        int8_t *xq = (int8_t *)malloc((size_t)T * In);
+        float  *xs = (float *)malloc((size_t)T * sizeof(float));
+        quant_ctx_t qctx = { x, xq, xs, T, In };
+        tpool_run(&s->pool, quant_worker, &qctx);
+        linear_ctx_t ctx = { x, xq, xs, y, w, b, T, In, Out };
+        tpool_run(&s->pool, linear_worker, &ctx);
+        free(xs); free(xq);
+    } else {
+        linear_ctx_t ctx = { x, NULL, NULL, y, w, b, T, In, Out };
+        tpool_run(&s->pool, linear_worker, &ctx);
+    }
+}
+
 static void linear_run(silero_t *s, const float *x, float *y, tensor_t w, const float *b, int T) {
-    linear_ctx_t ctx = { x, y, w, b, T, (int)w.cols, (int)w.rows };
-    tpool_run(&s->pool, linear_worker, &ctx);
+    linear_run_ex(s, x, y, w, b, T, 1);
 }
 
 static void conv1d_run(silero_t *s, const float *x, float *y, tensor_t w, const float *b, int T) {
@@ -523,7 +711,17 @@ static void mha_worker(int tid, int nt, void *vctx) {
             for (int j = 0; j < T; j++) {
                 float p = scores[j] * inv;
                 const float *vj = m->qkv + (size_t)j * 3 * D + 2 * D + hoff;
-                for (int d = 0; d < hd; d++) ci[d] += p * vj[d];
+                int d = 0;
+#ifdef __ARM_NEON
+                float32x4_t vp = vdupq_n_f32(p);
+                for (; d + 16 <= hd; d += 16) {
+                    vst1q_f32(ci + d,      vfmaq_f32(vld1q_f32(ci + d),      vp, vld1q_f32(vj + d)));
+                    vst1q_f32(ci + d + 4,  vfmaq_f32(vld1q_f32(ci + d + 4),  vp, vld1q_f32(vj + d + 4)));
+                    vst1q_f32(ci + d + 8,  vfmaq_f32(vld1q_f32(ci + d + 8),  vp, vld1q_f32(vj + d + 8)));
+                    vst1q_f32(ci + d + 12, vfmaq_f32(vld1q_f32(ci + d + 12), vp, vld1q_f32(vj + d + 12)));
+                }
+#endif
+                for (; d < hd; d++) ci[d] += p * vj[d];
             }
         }
     }
@@ -793,8 +991,9 @@ static int silero_synthesize(silero_t *s, const int32_t *ids, int N, int spk, fl
     s->prof_voc += silero_now() - t3;
 
     double t4 = silero_now();
+    /* Keep vocoder head projection in FP32 activations for clean magnitude/phase spectrum */
     float *hout = (float *)malloc((size_t)T * (2 * FFT_BINS) * sizeof(float));
-    linear_run(s, vx, hout, silero_get(s, "voc.hd_w"), (const float *)silero_get(s, "voc.hd_b").data, T);
+    linear_run_ex(s, vx, hout, silero_get(s, "voc.hd_w"), (const float *)silero_get(s, "voc.hd_b").data, T, 0);
     free(vx);
 
     const float *win = (const float *)silero_get(s, "voc.win").data;

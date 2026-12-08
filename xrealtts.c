@@ -101,22 +101,37 @@ static int write_wav_s16_mono(const char *path, const float *pcm, int nsamples) 
     return 0;
 }
 
-static int play_on_xreal(const float *pcm, int nsamples) {
-    const char *tmp = "/tmp/xrealtts_play.wav";
+static int play_on_xreal_slot(const float *pcm, int nsamples, int slot) {
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "/tmp/xrealtts_play_%d.wav", slot & 1);
     if (write_wav_s16_mono(tmp, pcm, nsamples) != 0) return -1;
     void *lib = dlopen("libaudio.so", RTLD_LAZY);
     if (!lib) lib = dlopen("/usr/lib/libaudio.so", RTLD_LAZY);
-    if (!lib) { fprintf(stderr, "[xrealtts] cannot dlopen libaudio.so\n"); return -1; }
+    if (!lib) { fprintf(stderr, "[xrealtts] cannot dlopen libaudio.so\n"); unlink(tmp); return -1; }
     int (*play_wav)(const char *) = (int (*)(const char *))dlsym(lib, "NRAudioPlayWavFile");
-    if (!play_wav) { fprintf(stderr, "[xrealtts] NRAudioPlayWavFile not found\n"); dlclose(lib); return -1; }
+    if (!play_wav) { fprintf(stderr, "[xrealtts] NRAudioPlayWavFile not found\n"); dlclose(lib); unlink(tmp); return -1; }
     int r = play_wav(tmp);
-    /* Give audio_service time to finish playback */
-    int ms = (int)((double)nsamples / 48.0) + 150;
+    int ms = (int)((double)nsamples / 48.0) + 120;
     struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
     unlink(tmp);
     dlclose(lib);
     return r;
+}
+
+/* Async background playback thread so chunk N plays while chunk N+1 synthesizes */
+typedef struct {
+    float *pcm;
+    int nsamples;
+    int slot;
+} play_job_t;
+
+static void *play_thread_fn(void *arg) {
+    play_job_t *j = (play_job_t *)arg;
+    play_on_xreal_slot(j->pcm, j->nsamples, j->slot);
+    free(j->pcm);
+    free(j);
+    return NULL;
 }
 
 static int parse_voice(const char *v) {
@@ -216,11 +231,13 @@ int main(int argc, char **argv) {
     }
     double t_load = now_sec() - t0;
 
-    /* Group sentences into natural chunks up to ~450 bytes (split on newline or sentence boundary >350B)
-     * so Silero v5.6 generates full prosody and natural punctuation pauses across sentences. */
+    /* Group sentences into natural chunks up to ~240 bytes (keeps O(T^2) decoder fast & RAM ~35MB
+     * while preserving prosody and punctuation pauses; streams --play while next chunk synthesizes). */
     float *all_pcm = NULL;
     int total_samples = 0;
     int spk = parse_voice(voice_name);
+    pthread_t play_th;
+    int play_active = 0, play_slot = 0;
 
     double t_synth0 = now_sec();
     const char *p = text_buf;
@@ -236,10 +253,10 @@ int main(int argc, char **argv) {
             if (c == '\n') { last_sent_end = p; break; }
             if ((c == '.' || c == '!' || c == '?') && (*p == ' ' || *p == '\n' || *p == 0)) {
                 last_sent_end = p;
-                if ((size_t)(p - start) >= 350) break;
+                if ((size_t)(p - start) >= 180) break;
             }
             if (c == ' ') last_space = p;
-            if ((size_t)(p - start) >= 480) {
+            if ((size_t)(p - start) >= 280) {
                 if (last_sent_end) p = last_sent_end;
                 else if (last_space) p = last_space;
                 break;
@@ -265,15 +282,28 @@ int main(int argc, char **argv) {
         float *pcm = NULL;
         int ns = silero_synthesize(&silero, ids, nids, spk, speed, &pcm);
         if (ns > 0 && pcm) {
-            int pause = (total_samples > 0) ? (48000 * 45 / 100) : 0; /* 450 ms between chunks */
-            all_pcm = (float *)realloc(all_pcm, (size_t)(total_samples + pause + ns) * sizeof(float));
-            if (pause > 0) memset(all_pcm + total_samples, 0, (size_t)pause * sizeof(float));
-            memcpy(all_pcm + total_samples + pause, pcm, (size_t)ns * sizeof(float));
-            total_samples += pause + ns;
-            free(pcm);
+            if (out_path) {
+                int pause = (total_samples > 0) ? (48000 * 42 / 100) : 0; /* 420 ms between chunks */
+                all_pcm = (float *)realloc(all_pcm, (size_t)(total_samples + pause + ns) * sizeof(float));
+                if (pause > 0) memset(all_pcm + total_samples, 0, (size_t)pause * sizeof(float));
+                memcpy(all_pcm + total_samples + pause, pcm, (size_t)ns * sizeof(float));
+                total_samples += pause + ns;
+            } else {
+                total_samples += ns;
+            }
+            if (do_play) {
+                if (play_active) { pthread_join(play_th, NULL); play_active = 0; }
+                play_job_t *job = (play_job_t *)malloc(sizeof(*job));
+                job->pcm = pcm; job->nsamples = ns; job->slot = play_slot++;
+                pthread_create(&play_th, NULL, play_thread_fn, job);
+                play_active = 1;
+            } else {
+                free(pcm);
+            }
         }
     }
     double t_synth = now_sec() - t_synth0;
+    if (play_active) pthread_join(play_th, NULL);
     double audio_sec = (double)total_samples / 48000.0;
     double rtf = (audio_sec > 0.0) ? (t_synth / audio_sec) : 0.0;
     double rss = read_proc_mb("VmRSS:");
@@ -287,9 +317,6 @@ int main(int argc, char **argv) {
         if (write_wav_s16_mono(out_path, all_pcm, total_samples) == 0) {
             fprintf(stderr, "[xrealtts] wrote %s\n", out_path);
         }
-    }
-    if (do_play && total_samples > 0) {
-        play_on_xreal(all_pcm, total_samples);
     }
 
     free(all_pcm);
