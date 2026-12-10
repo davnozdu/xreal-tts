@@ -1,6 +1,6 @@
 # xreal-tts — офлайн-синтез русской речи (TTS) для XREAL One Pro
 
-[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-%D0%BE%D1%82%20%245-EA4AAA?labelColor=24292f&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/davnozdu) [![PayPal](https://img.shields.io/badge/PayPal-%D0%B4%D0%BE%D0%BD%D0%B0%D1%82%20%D0%B1%D0%B5%D0%B7%20%D0%BF%D0%BB%D1%8E%D1%88%D0%B5%D0%BA-00457C?labelColor=0070ba&logo=paypal&logoColor=white)](https://paypal.me/davnozdu) [![ЮMoney](https://davnozdu.github.io/support/badges/yoomoney.svg)](https://yoomoney.ru/to/41001241988579)
 
 Самодостаточный нативный C99 + ARM64 NEON комбайн для озвучивания русского текста (в том числе ответов LLM) прямо на очках **XREAL One Pro** (`4× Cortex-A53`, `aarch64`, `glibc 2.25`, 238 МБ Linux RAM).
 
