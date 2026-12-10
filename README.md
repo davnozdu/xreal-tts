@@ -1,5 +1,7 @@
 # xreal-tts — офлайн-синтез русской речи (TTS) для XREAL One Pro
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Самодостаточный нативный C99 + ARM64 NEON комбайн для озвучивания русского текста (в том числе ответов LLM) прямо на очках **XREAL One Pro** (`4× Cortex-A53`, `aarch64`, `glibc 2.25`, 238 МБ Linux RAM).
 
 - **Быстрее реального времени в 2–2,5× на CPU очков:** `RTF 0.41–0.48` при 48 кГц (с потоковым `--play` первый звук идёт сразу после 1-го чанка).
@@ -77,3 +79,13 @@ echo "Ответ от нейросети готов." | /usrdata/opt/var/tts/xre
 - Исходный код `xreal-tts` (`*.c`, `*.h`, `export_model.py`, `build.sh`): **MIT**.
 - Веса модели **Silero TTS v5.6** (`v5_6_ru.pt` → `silero_v56_q8.bin`) распространяются авторами Silero по лицензии **CC BY-NC-SA 4.0** и в репозиторий не включаются.
 - Словарь `stress.bin` собирается из ресурсов `ruvoice-tts` (см. лицензии в `ruvoice-tts`).
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
